@@ -271,7 +271,7 @@
     border-radius: 3px;
     font-size: 11px;
     color: #666;
-    max-height: 160px;
+    max-height: 180px;
     overflow-y: auto;
     white-space: pre-wrap;
     word-break: break-all;
@@ -318,12 +318,13 @@
   <div class="box">
     <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop a RAR archive">
       <p><strong>Drop a .rar archive here</strong> or click to choose a file</p>
-      <p class="hint">Extracts entries one at a time via getFilesObject() + extract() and streams ZIP64 to disk when supported</p>
+      <p class="hint">Inspects RAR signature, extracts entries via getFilesObject() + extract(), and streams ZIP64 to disk</p>
     </div>
 
     <div class="meta-row" style="margin-top: 14px; margin-bottom: 0; padding-bottom: 0; border-bottom: 0;">
       <span>File: <strong id="meta-name">-</strong></span>
       <span>Size: <strong id="meta-size">-</strong></span>
+      <span>Signature: <strong id="meta-sig">-</strong></span>
       <span>Output Mode: <strong id="meta-mode">-</strong></span>
     </div>
   </div>
@@ -339,7 +340,10 @@
 </div>
 
 <script type="module">
-  import { downloadZip } from "https://esm.sh/client-zip@2.4.5";
+  import { downloadZip } from "https://cdn.jsdelivr.net/npm/client-zip@2.4.5/+esm";
+
+  const LIBARCHIVE_ESM    = "https://cdn.jsdelivr.net/npm/libarchive.js@1.3.0/dist/libarchive.js";
+  const LIBARCHIVE_WORKER = "https://cdn.jsdelivr.net/npm/libarchive.js@1.3.0/dist/worker-bundle.js";
 
   const fileInput     = document.getElementById("rar-file");
   const fileLabel     = document.getElementById("file-label");
@@ -351,6 +355,7 @@
   const errorEl       = document.getElementById("error");
   const metaNameEl    = document.getElementById("meta-name");
   const metaSizeEl    = document.getElementById("meta-size");
+  const metaSigEl     = document.getElementById("meta-sig");
   const metaModeEl    = document.getElementById("meta-mode");
   const progressBox   = document.getElementById("progress-box");
   const progressTitle = document.getElementById("progress-title");
@@ -364,6 +369,7 @@
     : "Browser Download Fallback (ZIP64)";
 
   let selectedFile = null;
+  let detectedSig  = "-";
   let activeWorker = null;
   let cancelled    = false;
 
@@ -395,6 +401,31 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  async function detectRarSignature(file) {
+    const buf = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const hex = Array.from(buf.slice(0, 8)).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+
+    // RAR5 signature: 52 61 72 21 1A 07 01 00
+    if (
+      buf.length >= 8 &&
+      buf[0] === 0x52 && buf[1] === 0x61 && buf[2] === 0x72 && buf[3] === 0x21 &&
+      buf[4] === 0x1A && buf[5] === 0x07 && buf[6] === 0x01 && buf[7] === 0x00
+    ) {
+      return "RAR5 (" + hex + ")";
+    }
+
+    // RAR4 signature: 52 61 72 21 1A 07 00
+    if (
+      buf.length >= 7 &&
+      buf[0] === 0x52 && buf[1] === 0x61 && buf[2] === 0x72 && buf[3] === 0x21 &&
+      buf[4] === 0x1A && buf[5] === 0x07 && buf[6] === 0x00
+    ) {
+      return "RAR4 (" + hex + ")";
+    }
+
+    return "Unknown / Not RAR (" + hex + ")";
+  }
+
   function updateProgress(processedBytes, totalBytes, doneEntries, totalEntries, currentName) {
     progressBox.classList.add("show");
     const pct = totalEntries > 0
@@ -408,7 +439,7 @@
       (currentName ? " — " + currentName : "");
   }
 
-  function selectFile(file) {
+  async function selectFile(file) {
     if (!file) return;
     clearError();
     logEl.textContent = "";
@@ -416,9 +447,11 @@
     progressFill.style.width = "0%";
 
     selectedFile = file;
+    detectedSig = await detectRarSignature(file);
     fileLabel.textContent = file.name + " (" + formatBytes(file.size) + ")";
     metaNameEl.textContent = file.name;
     metaSizeEl.textContent = formatBytes(file.size);
+    metaSigEl.textContent = detectedSig;
     convertBtn.disabled = false;
     clearBtn.disabled = false;
     setStatus("Ready to convert " + file.name + ".");
@@ -429,10 +462,12 @@
       cancelConversion();
     }
     selectedFile = null;
+    detectedSig = "-";
     fileInput.value = "";
     fileLabel.textContent = "Choose .rar file (up to 5 GB+)";
     metaNameEl.textContent = "-";
     metaSizeEl.textContent = "-";
+    metaSigEl.textContent = "-";
     convertBtn.disabled = true;
     clearBtn.disabled = true;
     cancelBtn.disabled = true;
@@ -457,20 +492,22 @@
 
   function buildWorkerUrl() {
     const workerCode = `
-      import { Archive } from "https://esm.sh/libarchive.js@1.3.0/dist/libarchive.js";
+      import { Archive } from ${JSON.stringify(LIBARCHIVE_ESM)};
 
       self.addEventListener("error", (event) => {
         self.postMessage({
           type: "error",
-          message: "Worker error: " + (event.message || "Unknown worker error")
+          message: "Worker runtime error: " + (event.message || "Unknown worker error")
         });
       });
 
       self.addEventListener("unhandledrejection", (event) => {
-        const reason = event.reason && event.reason.message ? event.reason.message : String(event.reason || "Unhandled promise rejection");
+        const reason = event.reason && event.reason.message
+          ? event.reason.message
+          : String(event.reason || "Unhandled promise rejection");
         self.postMessage({
           type: "error",
-          message: "Worker rejection: " + reason
+          message: "Worker promise rejection: " + reason
         });
       });
 
@@ -492,18 +529,39 @@
         if (type !== "start" || !file) return;
 
         try {
-          self.postMessage({ type: "phase", message: "Initializing libarchive WASM…" });
+          self.postMessage({ type: "phase", message: "Initializing Archive client with worker bundle…" });
           Archive.init({
-            workerUrl: "https://esm.sh/libarchive.js@1.3.0/dist/worker-bundle.js"
+            workerUrl: ${JSON.stringify(LIBARCHIVE_WORKER)}
           });
 
-          self.postMessage({ type: "phase", message: "Opening RAR archive & scanning entries…" });
+          self.postMessage({ type: "phase", message: "Opening archive (" + file.name + ", " + file.size + " bytes)…" });
           const archive = await Archive.open(file);
+
+          let encryptedStatus = null;
+          if (typeof archive.hasEncryptedData === "function") {
+            try {
+              encryptedStatus = await archive.hasEncryptedData();
+              self.postMessage({
+                type: "phase",
+                message: "Encrypted data check: " + String(encryptedStatus)
+              });
+            } catch (encErr) {
+              self.postMessage({
+                type: "phase",
+                message: "Encryption check warning: " + (encErr && encErr.message ? encErr.message : String(encErr))
+              });
+            }
+          }
+
+          self.postMessage({ type: "phase", message: "Listing entries via getFilesObject()…" });
           const filesObj = await archive.getFilesObject();
           const entries = collectEntries(filesObj);
 
           if (!entries.length) {
-            throw new Error("No extractable files found in archive (it may be empty, corrupt, or password-protected).");
+            throw new Error(
+              "getFilesObject() returned 0 entries (encrypted=" + String(encryptedStatus) +
+              "). Archive may use an unsupported RAR feature, solid/large dictionary limit in WASM, or be password-protected."
+            );
           }
 
           self.postMessage({ type: "index", total: entries.length });
@@ -600,7 +658,7 @@
     progressTitle.textContent = "Converting " + selectedFile.name + " → " + defaultZipName;
     updateProgress(0, selectedFile.size, 0, 0, "");
     setStatus("Starting extractor worker…");
-    appendLog("Selected: " + selectedFile.name + " (" + formatBytes(selectedFile.size) + ")");
+    appendLog("Selected: " + selectedFile.name + " (" + formatBytes(selectedFile.size) + "), Signature: " + detectedSig);
 
     const workerUrl = buildWorkerUrl();
     const worker = new Worker(workerUrl, { type: "module" });
