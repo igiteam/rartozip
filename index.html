@@ -28,7 +28,7 @@
 <!-- Twitter Card -->
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="RAR to ZIP">
-<meta property="twitter:description" content="Convert RAR archives to ZIP directly in your browser">
+<meta name="twitter:description" content="Convert RAR archives to ZIP directly in your browser">
 <meta name="twitter:image" content="https://raw.githubusercontent.com/igiteam/rartozip/refs/heads/main/rartozip.png">
 <meta name="twitter:image:alt" content="RAR to ZIP icon">
 
@@ -271,7 +271,7 @@
     border-radius: 3px;
     font-size: 11px;
     color: #666;
-    max-height: 140px;
+    max-height: 160px;
     overflow-y: auto;
     white-space: pre-wrap;
     word-break: break-all;
@@ -312,13 +312,13 @@
 <div id="main-wrap">
   <div class="header">
     <h1><a href="?">RAR to ZIP</a></h1>
-    <p>Client-side RAR to ZIP converter with streaming ZIP64 output for large archives</p>
+    <p>Client-side RAR to ZIP converter with per-entry extraction &amp; ZIP64 output</p>
   </div>
 
   <div class="box">
     <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop a RAR archive">
       <p><strong>Drop a .rar archive here</strong> or click to choose a file</p>
-      <p class="hint">Uses direct disk streaming (File System Access API) when supported to keep memory low on 5 GB+ files</p>
+      <p class="hint">Extracts entries one at a time via getFilesObject() + extract() and streams ZIP64 to disk when supported</p>
     </div>
 
     <div class="meta-row" style="margin-top: 14px; margin-bottom: 0; padding-bottom: 0; border-bottom: 0;">
@@ -341,22 +341,22 @@
 <script type="module">
   import { downloadZip } from "https://esm.sh/client-zip@2.4.5";
 
-  const fileInput    = document.getElementById("rar-file");
-  const fileLabel    = document.getElementById("file-label");
-  const dropzone     = document.getElementById("dropzone");
-  const convertBtn   = document.getElementById("convert");
-  const cancelBtn    = document.getElementById("cancel");
-  const clearBtn     = document.getElementById("clear");
-  const statusEl     = document.getElementById("status");
-  const errorEl      = document.getElementById("error");
-  const metaNameEl   = document.getElementById("meta-name");
-  const metaSizeEl   = document.getElementById("meta-size");
-  const metaModeEl   = document.getElementById("meta-mode");
-  const progressBox  = document.getElementById("progress-box");
-  const progressTitle= document.getElementById("progress-title");
-  const progressText = document.getElementById("progress-text");
-  const progressFill = document.getElementById("progress-fill");
-  const logEl        = document.getElementById("log");
+  const fileInput     = document.getElementById("rar-file");
+  const fileLabel     = document.getElementById("file-label");
+  const dropzone      = document.getElementById("dropzone");
+  const convertBtn    = document.getElementById("convert");
+  const cancelBtn     = document.getElementById("cancel");
+  const clearBtn      = document.getElementById("clear");
+  const statusEl      = document.getElementById("status");
+  const errorEl       = document.getElementById("error");
+  const metaNameEl    = document.getElementById("meta-name");
+  const metaSizeEl    = document.getElementById("meta-size");
+  const metaModeEl    = document.getElementById("meta-mode");
+  const progressBox   = document.getElementById("progress-box");
+  const progressTitle = document.getElementById("progress-title");
+  const progressText  = document.getElementById("progress-text");
+  const progressFill  = document.getElementById("progress-fill");
+  const logEl         = document.getElementById("log");
 
   const supportsStreamSave = typeof window.showSaveFilePicker === "function";
   metaModeEl.textContent = supportsStreamSave
@@ -395,14 +395,16 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
-  function updateProgress(processedBytes, totalBytes, entryCount, currentName) {
+  function updateProgress(processedBytes, totalBytes, doneEntries, totalEntries, currentName) {
     progressBox.classList.add("show");
-    const pct = totalBytes > 0 ? Math.min(100, Math.round((processedBytes / totalBytes) * 100)) : 0;
+    const pct = totalEntries > 0
+      ? Math.min(100, Math.round((doneEntries / totalEntries) * 100))
+      : (totalBytes > 0 ? Math.min(100, Math.round((processedBytes / totalBytes) * 100)) : 0);
+
     progressFill.style.width = pct + "%";
     progressText.textContent =
-      "Entries: " + entryCount +
-      " | Extracted: " + formatBytes(processedBytes) +
-      (totalBytes > 0 ? " / " + formatBytes(totalBytes) + " (" + pct + "%)" : "") +
+      "Files: " + doneEntries + (totalEntries > 0 ? " / " + totalEntries : "") +
+      " | Extracted: " + formatBytes(processedBytes) + " (" + pct + "%)" +
       (currentName ? " — " + currentName : "");
   }
 
@@ -454,25 +456,35 @@
   }
 
   function buildWorkerUrl() {
-    // Runs libarchive.js in a dedicated Worker and yields extracted file entries
-    // via a pull-based ReadableStream so backpressure controls memory usage.
     const workerCode = `
       import { Archive } from "https://esm.sh/libarchive.js@1.3.0/dist/libarchive.js";
 
-      Archive.init({
-        workerUrl: "https://esm.sh/libarchive.js@1.3.0/dist/worker-bundle.js"
+      self.addEventListener("error", (event) => {
+        self.postMessage({
+          type: "error",
+          message: "Worker error: " + (event.message || "Unknown worker error")
+        });
       });
 
-      function flattenTree(obj, prefix = "", out = []) {
-        for (const [name, value] of Object.entries(obj || {})) {
-          const fullPath = prefix ? prefix + "/" + name : name;
-          if (value instanceof File) {
-            out.push({ path: fullPath, file: value });
-          } else if (value && typeof value === "object") {
-            flattenTree(value, fullPath, out);
+      self.addEventListener("unhandledrejection", (event) => {
+        const reason = event.reason && event.reason.message ? event.reason.message : String(event.reason || "Unhandled promise rejection");
+        self.postMessage({
+          type: "error",
+          message: "Worker rejection: " + reason
+        });
+      });
+
+      function collectEntries(node, prefix = "", list = []) {
+        if (!node || typeof node !== "object") return list;
+        for (const [key, val] of Object.entries(node)) {
+          const path = prefix ? prefix + "/" + key : key;
+          if (val && typeof val.extract === "function") {
+            list.push({ path, compressedFile: val });
+          } else if (val && typeof val === "object") {
+            collectEntries(val, path, list);
           }
         }
-        return out;
+        return list;
       }
 
       self.onmessage = async (event) => {
@@ -480,36 +492,48 @@
         if (type !== "start" || !file) return;
 
         try {
-          self.postMessage({ type: "phase", message: "Reading RAR archive index…" });
+          self.postMessage({ type: "phase", message: "Initializing libarchive WASM…" });
+          Archive.init({
+            workerUrl: "https://esm.sh/libarchive.js@1.3.0/dist/worker-bundle.js"
+          });
+
+          self.postMessage({ type: "phase", message: "Opening RAR archive & scanning entries…" });
           const archive = await Archive.open(file);
-          const tree = await archive.extractFiles();
-          const entries = flattenTree(tree);
+          const filesObj = await archive.getFilesObject();
+          const entries = collectEntries(filesObj);
 
           if (!entries.length) {
-            throw new Error("No files found inside the RAR archive (or archive may be empty/encrypted).");
+            throw new Error("No extractable files found in archive (it may be empty, corrupt, or password-protected).");
           }
+
+          self.postMessage({ type: "index", total: entries.length });
 
           let extractedBytes = 0;
           let count = 0;
 
-          for (const entry of entries) {
+          for (const item of entries) {
             count++;
-            const bytes = await entry.file.arrayBuffer();
-            const u8 = new Uint8Array(bytes);
-            extractedBytes += u8.byteLength;
+            self.postMessage({
+              type: "extracting",
+              name: item.path,
+              count,
+              total: entries.length,
+              extractedBytes
+            });
+
+            const extractedFile = await item.compressedFile.extract();
+            const size = extractedFile && typeof extractedFile.size === "number" ? extractedFile.size : 0;
+            extractedBytes += size;
 
             self.postMessage({
               type: "entry",
-              name: entry.path,
-              size: u8.byteLength,
+              name: item.path,
+              size,
+              count,
+              total: entries.length,
               extractedBytes,
-              count
+              file: extractedFile
             });
-
-            self.postMessage(
-              { type: "chunk", name: entry.path, data: u8 },
-              [u8.buffer]
-            );
           }
 
           self.postMessage({ type: "done", count, extractedBytes });
@@ -548,12 +572,11 @@
     cancelled = false;
 
     const defaultZipName = selectedFile.name.replace(/\.rar$/i, "") + ".zip";
-    let fileHandle = null;
     let writableStream = null;
 
     if (supportsStreamSave) {
       try {
-        fileHandle = await window.showSaveFilePicker({
+        const fileHandle = await window.showSaveFilePicker({
           suggestedName: defaultZipName,
           types: [{
             description: "ZIP Archive",
@@ -575,26 +598,28 @@
     clearBtn.disabled = true;
     cancelBtn.disabled = false;
     progressTitle.textContent = "Converting " + selectedFile.name + " → " + defaultZipName;
-    updateProgress(0, selectedFile.size, 0, "");
+    updateProgress(0, selectedFile.size, 0, 0, "");
     setStatus("Starting extractor worker…");
+    appendLog("Selected: " + selectedFile.name + " (" + formatBytes(selectedFile.size) + ")");
 
     const workerUrl = buildWorkerUrl();
     const worker = new Worker(workerUrl, { type: "module" });
     activeWorker = worker;
 
-    let entryQueue = [];
-    let waiters = [];
+    const entryQueue = [];
+    const waiters = [];
     let workerFinished = false;
     let workerError = null;
-    let entryCount = 0;
+    let totalEntries = 0;
+    let doneEntries = 0;
     let extractedBytes = 0;
 
-    function pushEntry(item) {
+    function pushEntry(zipEntry) {
       if (waiters.length > 0) {
         const resolve = waiters.shift();
-        resolve({ value: item, done: false });
+        resolve({ value: zipEntry, done: false });
       } else {
-        entryQueue.push(item);
+        entryQueue.push(zipEntry);
       }
     }
 
@@ -636,19 +661,24 @@
       if (msg.type === "phase") {
         setStatus(msg.message);
         appendLog(msg.message);
+      } else if (msg.type === "index") {
+        totalEntries = msg.total;
+        appendLog("Found " + totalEntries + " archive entry(s).");
+        updateProgress(0, selectedFile.size, 0, totalEntries, "");
+      } else if (msg.type === "extracting") {
+        setStatus("Extracting (" + msg.count + "/" + msg.total + "): " + msg.name);
       } else if (msg.type === "entry") {
-        entryCount = msg.count;
+        doneEntries = msg.count;
+        totalEntries = msg.total;
         extractedBytes = msg.extractedBytes;
-        updateProgress(extractedBytes, selectedFile.size, entryCount, msg.name);
-        setStatus("Extracting (" + entryCount + "): " + msg.name);
-      } else if (msg.type === "chunk") {
+        updateProgress(extractedBytes, selectedFile.size, doneEntries, totalEntries, msg.name);
         pushEntry({
           name: msg.name,
-          lastModified: new Date(),
-          input: msg.data
+          lastModified: msg.file && msg.file.lastModified ? new Date(msg.file.lastModified) : new Date(),
+          input: msg.file
         });
       } else if (msg.type === "done") {
-        appendLog("Extracted " + msg.count + " entries (" + formatBytes(msg.extractedBytes) + ").");
+        appendLog("Extracted " + msg.count + " entry(s) (" + formatBytes(msg.extractedBytes) + ").");
         finishQueue(null);
       } else if (msg.type === "error") {
         finishQueue(msg.message);
@@ -656,7 +686,11 @@
     };
 
     worker.onerror = (err) => {
-      finishQueue(err && err.message ? err.message : "Worker encountered an unexpected error.");
+      finishQueue(err && err.message ? err.message : "Worker script failed to load or execute.");
+    };
+
+    worker.onmessageerror = () => {
+      finishQueue("Failed to deserialize message from worker.");
     };
 
     worker.postMessage({ type: "start", file: selectedFile });
@@ -667,16 +701,22 @@
       if (writableStream) {
         setStatus("Streaming ZIP64 archive directly to disk…");
         await zipResponse.body.pipeTo(writableStream);
+        if (doneEntries === 0) {
+          throw new Error("0 files were extracted; archive may be unsupported or encrypted.");
+        }
         progressFill.style.width = "100%";
-        setStatus("Done! Saved " + defaultZipName + ".");
+        setStatus("Done! Saved " + defaultZipName + " (" + doneEntries + " files).");
         appendLog("Saved ZIP archive to disk.");
       } else {
         setStatus("Building ZIP archive in browser…");
         const blob = await zipResponse.blob();
         if (!cancelled) {
+          if (doneEntries === 0) {
+            throw new Error("0 files were extracted; archive may be unsupported or encrypted.");
+          }
           triggerBlobDownload(blob, defaultZipName);
           progressFill.style.width = "100%";
-          setStatus("Done! Downloaded " + defaultZipName + ".");
+          setStatus("Done! Downloaded " + defaultZipName + " (" + formatBytes(blob.size) + ").");
           appendLog("Triggered browser download (" + formatBytes(blob.size) + ").");
         }
       }
